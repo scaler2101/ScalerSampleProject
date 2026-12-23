@@ -1,4 +1,4 @@
-# Scaler DevOps Assessment: Deploy to Amazon EKS with Terraform and RDS
+# Assessment: Deploy to Amazon EKS with Terraform and RDS
 
 **Project:** DevOps Task Board
 
