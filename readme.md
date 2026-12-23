@@ -1,4 +1,4 @@
-# Assessment: Deploy to Amazon EKS with Terraform and RDS
+# Scaler DevOps Assessment: Deploy to Amazon EKS with Terraform and RDS
 
 **Project:** DevOps Task Board
 
@@ -58,7 +58,7 @@ Your mission is to containerize the application, provision an EKS cluster and an
 
 ### Rules
 
-- Create all AWS infrastructure with Terraform. Do not create it by hand in the AWS Console.
+- Create all AWS infrastructure with Terraform, not by hand in the AWS Console. The only exception is the storage for Terraform remote state (see Task 2.1).
 - Application changes are allowed, but existing functionality must continue to work.
 - Do not commit passwords, AWS keys, Terraform state, or Secret manifests containing real values.
 - Do not use a `LoadBalancer` Service. The application Service must be `ClusterIP`.
@@ -70,7 +70,7 @@ EKS, EC2 worker nodes, NAT gateways, and RDS are **billed while they exist, even
 
 ### Prerequisites
 
-An AWS account with permission to create VPC, EKS, EC2, IAM, and RDS resources, plus Docker, Terraform, AWS CLI v2, and `kubectl`.
+An AWS account with permission to create VPC, EKS, EC2, IAM, RDS, and S3 resources, plus Docker, Terraform, AWS CLI v2, and `kubectl`.
 
 ---
 
@@ -109,8 +109,6 @@ Push the image to a registry of your choice:
 
 Use versioned tags such as `v1` and `v2`. Do not deploy `latest`.
 
-> **Note:** The image architecture must match the worker nodes. On an Apple Silicon Mac, build for `x86_64` nodes with `docker build --platform linux/amd64 ...`.
-
 **Deliverable:** `Dockerfile`, `.dockerignore`, and a versioned image in a registry.
 
 ---
@@ -119,7 +117,25 @@ Use versioned tags such as `v1` and `v2`. Do not deploy `latest`.
 
 You may write the resources yourself or use the community modules (`terraform-aws-modules/vpc/aws` and `terraform-aws-modules/eks/aws`). If you use modules, pin their versions and be ready to explain what they create.
 
-### 2.1 Network
+### 2.1 Remote state
+
+Store the Terraform state in an S3 backend instead of on your laptop. Set this up before creating anything else.
+
+| Setting | Specification |
+|---|---|
+| Backend | S3 |
+| Bucket versioning | Enabled, so an earlier state can be recovered |
+| Encryption | Enabled |
+| Public access | Blocked |
+| State locking | Enabled, with S3 native locking (`use_lockfile = true`, Terraform 1.10 or later) or a DynamoDB table |
+
+The bucket must exist before `terraform init` can use it, so it cannot be created by the same configuration that stores its state there. Create it with a small separate Terraform configuration or the AWS CLI.
+
+**Validation:** Run `terraform state list` and show that the state file is in the bucket. Your project folder should have no `terraform.tfstate` file at its top level.
+
+**Question to answer:** What could go wrong if two people run `terraform apply` at the same time without state locking?
+
+### 2.2 Network
 
 | Setting | Specification |
 |---|---|
@@ -129,11 +145,19 @@ You may write the resources yourself or use the community modules (`terraform-aw
 | Public subnet | 1, for the NAT gateway |
 | Private subnets: worker nodes | 2, one per Availability Zone |
 | Private subnets: database | 2, one per Availability Zone |
-| NAT gateway | 1 |
+| NAT gateway | 1, in the public subnet |
 
 > **Note:** EKS and RDS each require subnets in at least two Availability Zones, which is why there are two of each private subnet.
 
-### 2.2 EKS cluster
+**What the NAT gateway does:** the worker nodes are in private subnets, so they have no direct route to the internet. They still need outbound access to join the cluster and pull container images. The NAT gateway provides that outbound access without letting anything on the internet open a connection to the nodes. For this to work:
+
+- The public subnet's route table sends `0.0.0.0/0` to an internet gateway.
+- The worker node subnets' route table sends `0.0.0.0/0` to the NAT gateway.
+- The database subnets need no internet route.
+
+If the nodes never join the cluster, check these routes first.
+
+### 2.3 EKS cluster
 
 | Setting | Specification |
 |---|---|
@@ -154,7 +178,7 @@ configuration_values = jsonencode({
 })
 ```
 
-### 2.3 RDS database
+### 2.4 RDS database
 
 | Setting | Specification |
 |---|---|
@@ -172,12 +196,12 @@ Do not hardcode the database password. Generate it with Terraform (for example, 
 
 > **Note:** RDS does not accept `/`, `@`, `"`, or spaces in the master password.
 
-### 2.4 Terraform practices
+### 2.5 Terraform practices
 
 - Organize the code into clear files or modules.
 - Use variables for the region, names, and sizes.
 - Provide outputs for the cluster name, region, RDS endpoint, and ECR URL if used. Mark any password output as `sensitive`.
-- Terraform state stores the database password in plain text, so never commit it. Add `*.tfstate*`, `*.tfvars`, and `.terraform/` to `.gitignore`. Do commit `.terraform.lock.hcl`.
+- Terraform state can contain the database password in plain text. Limit who can read the state bucket, and never commit state files. Add `*.tfstate*`, `*.tfvars`, and `.terraform/` to `.gitignore`. Do commit `.terraform.lock.hcl`.
 
 **Validation:**
 
@@ -225,7 +249,9 @@ Requirements:
 2. SQL queries are parameterized. Do not build them by joining strings.
 3. `/readyz` returns HTTP `503` when the database is unreachable.
 4. `/healthcheck` does **not** depend on the database. Otherwise a database outage would make Kubernetes restart healthy Pods.
-5. Database errors are logged without exposing the password.
+5. The application creates the tasks table at startup if it does not exist. Several Pods can start together, so this must be safe to repeat and must never delete existing data.
+6. If the database is unreachable at startup, the application keeps running, reports not ready, and retries until it connects.
+7. Database errors are logged without exposing the password.
 
 Add the PostgreSQL client library to the image, then publish it as `v2`.
 
@@ -279,16 +305,7 @@ resources:
     memory: 256Mi
 ```
 
-### 4.4 Init containers
-
-Add init containers that run before the application starts:
-
-1. **Wait for the database:** retry until RDS accepts connections, for example with `pg_isready`.
-2. **Initialize the schema:** create the tasks table if it does not exist.
-
-Schema initialization runs every time a Pod starts, and several Pods can start together. It must be safe to repeat and must never delete existing data.
-
-### 4.5 Service
+### 4.4 Service
 
 Expose the application inside the cluster with a **ClusterIP** Service. Use port-forwarding to open the dashboard:
 
@@ -298,7 +315,7 @@ kubectl port-forward -n task-board svc/task-board 8080:80
 
 Then open `http://localhost:8080`.
 
-### 4.6 Network policies
+### 4.5 Network policies
 
 Start by denying all ingress and egress in the `task-board` namespace, then allow only what is needed:
 
@@ -312,7 +329,7 @@ RDS is outside the cluster, so it has no Pod labels to select. Use an `ipBlock` 
 
 **Question to answer:** The RDS security group already restricts access to the database. What does the egress NetworkPolicy add?
 
-### 4.7 Horizontal Pod Autoscaler
+### 4.6 Horizontal Pod Autoscaler
 
 | Setting | Specification |
 |---|---|
@@ -326,7 +343,7 @@ Once the HPA is active, it owns the replica count. Remove `replicas` from the De
 
 ```bash
 kubectl get pods,svc,hpa,networkpolicy -n task-board
-kubectl logs <pod-name> -n task-board -c <init-container-name>
+kubectl logs <pod-name> -n task-board
 ```
 
 **Deliverable:** Manifests that deploy a working application backed by RDS.
@@ -335,13 +352,13 @@ kubectl logs <pod-name> -n task-board -c <init-container-name>
 
 ## Task 5: Validate and Demonstrate
 
-Record the commands, output, or screenshots for each check.
+Record the commands and output for each check.
 
 | Check | How to test | Expected result |
 |---|---|---|
 | Persistence | Create tasks, then run `kubectl rollout restart` on the Deployment | Tasks are still there |
 | Consistency | Query each Pod separately | Every Pod returns the same tasks |
-| Init containers | Deploy with a wrong `DB_HOST` | New Pods stay in the `Init` stage and the old Pods keep serving. Then recover |
+| Failed rollout | Change `DB_HOST` in the ConfigMap to a wrong value and restart the Deployment | New Pods run but do not become ready, and the old Pods keep serving. Then recover |
 | Network policy: allowed | Call the Service from a Pod in `tools` | Request succeeds |
 | Network policy: blocked | Call the Service from a Pod in `default` | Request times out |
 | Egress policy | From an application Pod, connect to an external website | Connection fails |
@@ -363,9 +380,9 @@ Submit a Git repository containing:
 3. Terraform code.
 4. Kubernetes manifests.
 5. An architecture diagram.
-6. A README with setup, verification, troubleshooting, and teardown steps that another person can follow.
+6. A `SOLUTION.md` file with setup, verification, troubleshooting, and teardown steps that another person can follow.
 7. Evidence for every check in Task 5.
-8. Answers to the questions in Task 4.
+8. Answers to the questions in Tasks 2 and 4.
 
 Suggested structure:
 
@@ -378,7 +395,8 @@ Suggested structure:
 |-- Dockerfile
 |-- .dockerignore
 |-- .gitignore
-`-- README.md
+|-- SOLUTION.md
+`-- readme.md
 ```
 
 ### 6.2 Cleanup
@@ -388,3 +406,5 @@ terraform destroy
 ```
 
 Check the AWS Console afterwards to confirm that the EKS cluster, EC2 instances, NAT gateway, Elastic IP, and RDS instance are gone. If your ECR repository still contains images, delete them first or set `force_delete = true`.
+
+The remote state bucket, and the DynamoDB table if you used one, are not removed by this command. Delete them last, only after `terraform destroy` has succeeded.
